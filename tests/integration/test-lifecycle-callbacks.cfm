@@ -42,10 +42,24 @@ try {
 
 	// ---- Client B disconnects → expect onClose + onLastClose ----
 	wsB.disconnect();
-	sleep( 1000 );
 
-	// ---- Read event log and assert ----
-	events = fileRead( logFile ).listToArray( chr( 10 ) );
+	// onLastClose runs on an async thread (AsyncInvoker) and can arrive after onClose.
+	// Poll briefly instead of a single 1s sleep, which is sometimes not enough.
+	events = [];
+	deadline = getTickCount() + 5000;
+	do {
+		sleep( 200 );
+		if ( fileExists( logFile ) ) {
+			events = fileRead( logFile ).listToArray( chr( 10 ) );
+			foundLast = 0;
+			for ( e in events ) {
+				if ( e == "onLastClose" )
+					foundLast++;
+			}
+			if ( foundLast >= 1 )
+				break;
+		}
+	} while ( getTickCount() < deadline );
 
 	writeOutput( chr( 10 ) & "=== Events logged ===" & chr( 10 ) );
 	for ( e in events )
