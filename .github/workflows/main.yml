@@ -261,16 +261,10 @@ jobs:
       - name: Download Lucee JAR
         id: lucee-jar
         run: |
-          LUCEE_URL=$(curl -s "https://update.lucee.org/rest/update/provider/latest/${{ matrix.lucee }}/url" | tr -d '"')
-          if [ -z "$LUCEE_URL" ] || [[ "$LUCEE_URL" == *"error"* ]]; then
-            echo "ERROR: Could not get Lucee URL from update API for query: ${{ matrix.lucee }}"
-            exit 1
-          fi
-          LUCEE_FILENAME=$(basename "$LUCEE_URL")
-          LUCEE_VERSION=$(echo "$LUCEE_FILENAME" | sed 's/lucee-//;s/\.jar//')
+          PROPS="$RUNNER_TEMP/lucee-jar.properties"
+          python3 scripts/resolve-lucee-jar.py --query "${{ matrix.lucee }}" --download lucee.jar --properties-file "$PROPS"
+          LUCEE_VERSION=$(grep '^luceeResolvedVersion=' "$PROPS" | cut -d= -f2)
           echo "LUCEE_VERSION=$LUCEE_VERSION" >> $GITHUB_OUTPUT
-          echo "Downloading Lucee $LUCEE_VERSION from: $LUCEE_URL"
-          curl -L -f -o lucee.jar "$LUCEE_URL"
           if ! unzip -t lucee.jar > /dev/null 2>&1; then
             echo "ERROR: Downloaded JAR is corrupt!"
             exit 1
@@ -597,10 +591,10 @@ jobs:
       - name: Download Lucee JAR (7.0 snapshot)
         id: lucee-jar
         run: |
-          LUCEE_URL=$(curl -s "https://update.lucee.org/rest/update/provider/latest/7.0/snapshot/jar/url" | tr -d '"')
-          LUCEE_VERSION=$(basename "$LUCEE_URL" | sed 's/lucee-//;s/\.jar//')
+          PROPS="$RUNNER_TEMP/lucee-jar.properties"
+          python3 scripts/resolve-lucee-jar.py --query "7.0/snapshot/jar" --download lucee.jar --properties-file "$PROPS"
+          LUCEE_VERSION=$(grep '^luceeResolvedVersion=' "$PROPS" | cut -d= -f2)
           echo "LUCEE_VERSION=$LUCEE_VERSION" >> $GITHUB_OUTPUT
-          curl -L -f -o lucee.jar "$LUCEE_URL"
           rm -f lucee-express/lib/lucee-*.jar
           cp lucee.jar lucee-express/lib/
 

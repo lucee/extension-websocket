@@ -53,10 +53,8 @@ unzip -q "$TEST_DIR/express-template.zip" -d "$TEST_DIR/lucee-express"
 
 # Download Lucee JAR if not exists
 if [ ! -f "$TEST_DIR/lucee-$LUCEE_VERSION.jar" ]; then
-	echo "Downloading Lucee $LUCEE_VERSION JAR..."
-	LUCEE_FILENAME=$(curl -s "https://update.lucee.org/rest/update/provider/latest/$LUCEE_VERSION/all/jar/filename" | tr -d '"')
-	LUCEE_URL="https://cdn.lucee.org/$LUCEE_FILENAME"
-	curl -L -f -o "$TEST_DIR/lucee-$LUCEE_VERSION.jar" "$LUCEE_URL"
+	echo "Downloading Lucee $LUCEE_VERSION JAR from Maven..."
+	python3 "$SCRIPT_DIR/scripts/resolve-lucee-jar.py" --query "$LUCEE_VERSION/all/jar" --download "$TEST_DIR/lucee-$LUCEE_VERSION.jar"
 fi
 
 # Install Lucee JAR
