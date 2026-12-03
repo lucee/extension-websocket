@@ -52,7 +52,9 @@ public class WebSocketEndpointFactory {
 
 	//
 	private Map<String, Data> datas = new ConcurrentHashMap<>();
-	private boolean isEndpointRegistered = false;
+	private volatile boolean isEndpointRegistered = false;
+	// set as soon as a web context was seen that this factory tried to register the endpoint for
+	private volatile boolean webContextSeen = false;
 	private Object token = new Object();
 
 	public WebSocketEndpointFactory(Config config) {
@@ -227,6 +229,7 @@ public class WebSocketEndpointFactory {
 				if (cw != null && !WSUtil.isCliServletContext(cw)) {
 					Data data = getOrCreateData(cw);
 					if (data == null) continue;
+					webContextSeen = true;
 					if (data.mapping == null) {
 						PageContext pc = WSUtil.createPageContext(this, cw, null, null);
 						try {
@@ -320,10 +323,20 @@ public class WebSocketEndpointFactory {
 			int sleepTime = 500;
 			int count = 0;
 			while (alive && factory.isAlive()) {
-				count++;
-				if (count == 5) sleepTime = 1000; // after 2.5 seconds we increase to a 1 second interval
-				if (count == 20) sleepTime = 10000; // after 10 seconds we increase to a 10 second interval
-				else if (count == 30) sleepTime = 60000; // after an other 100 seconds we increase to a minute interval
+				// LDEV-7071: web contexts are loaded lazily, after an engine restart the first one can show up minutes after
+				// this thread started. Until this factory has seen its first web context and registered (or injected) its
+				// endpoint, Tomcat still hands every connection to the endpoint class of the previous engine, and those
+				// connections fail. So we must not back off to the slow intervals while waiting for the first web context.
+				if (!factory.webContextSeen) {
+					count = 0;
+					sleepTime = 500;
+				}
+				else {
+					count++;
+					if (count == 5) sleepTime = 1000; // after 2.5 seconds we increase to a 1 second interval
+					if (count == 20) sleepTime = 10000; // after 10 seconds we increase to a 10 second interval
+					else if (count == 30) sleepTime = 60000; // after an other 100 seconds we increase to a minute interval
+				}
 				try {
 					factory.scanWebContexts();
 
