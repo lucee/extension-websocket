@@ -96,13 +96,45 @@ public class WSUtil {
 				String reqURI = "";
 				if (WSUtil.getContainerType(cw) == WSUtil.TYPE_JAKARTA) reqURI = ((jakarta.websocket.Session) session).getRequestURI().toString();
 				else if (WSUtil.getContainerType(cw) == WSUtil.TYPE_JAVAX) reqURI = ((javax.websocket.Session) session).getRequestURI().toString();
-				reqContextPath = reqURI.substring(0, reqURI.indexOf("/ws"));
+				reqContextPath = getRequestContextPath(reqURI);
 			}
 			if (getContextPath(cw).equals(reqContextPath)) return cw;
 		}
 
 		throw new RuntimeException("no web context found matching context path [" + reqContextPath + "], available contexts: " + webs.length
 				+ ". If behind a reverse proxy, ensure the context path is preserved.");
+	}
+
+	/**
+	 * Context path of a websocket handshake request URI, i.e. the part before the "/ws" endpoint segment.
+	 * Session.getRequestURI() is normally a path ("/ws/Listener" or "/app/ws/Listener"), but behind a reverse
+	 * proxy Tomcat can hand out an absolute URI ("wss://127.0.0.1:8443/ws/Listener"). Only the path is used,
+	 * so the scheme and authority are never mistaken for a context path.
+	 */
+	static String getRequestContextPath(String reqURI) {
+		if (reqURI == null) return "";
+		String path = reqURI;
+		int scheme = path.indexOf("://");
+		if (scheme >= 0) {
+			int slash = path.indexOf('/', scheme + 3);
+			path = slash >= 0 ? path.substring(slash) : "/";
+		}
+		int q = path.indexOf('?');
+		if (q >= 0) path = path.substring(0, q);
+		int ws = indexOfWsSegment(path);
+		return ws >= 0 ? path.substring(0, ws) : path;
+	}
+
+	// index of the "/ws" path segment ("/ws", "/ws/..."), -1 if there is none
+	private static int indexOfWsSegment(String path) {
+		int from = 0;
+		while (true) {
+			int i = path.indexOf("/ws", from);
+			if (i < 0) return -1;
+			int end = i + 3;
+			if (end == path.length() || path.charAt(end) == '/') return i;
+			from = i + 1;
+		}
 	}
 
 	private static String getContextPath(ConfigWeb cw) {
