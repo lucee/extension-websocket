@@ -2,6 +2,7 @@
 
 ## 3.1.0.0 (unreleased)
 
+- [LDEV-6456](https://luceeserver.atlassian.net/browse/LDEV-6456) — fix websocket connections failing with `ConfigWeb is null — web context not resolved` when more than one web context is loaded: `Session.getRequestURI()` returns an absolute URI (e.g. `ws://localhost:8888/ws/Listener`), and the scheme and host were taken as the context path, so no web context matched. Only the path of the request URI is used now
 - [LDEV-7071](https://luceeserver.atlassian.net/browse/LDEV-7071) — after a Lucee engine restart (Tomcat keeps running) websocket connections were closed with a `ClassCastException` until the new extension instance had registered itself; web contexts load lazily and the registrar had already backed off to a 10s/60s poll interval, so this could take up to a minute after the first request. The registrar now polls every 500ms until it has seen its first web context
 - [LDEV-6457](https://luceeserver.atlassian.net/browse/LDEV-6457) — add `wsClient.getId()`, the id of the connection a listener function was called for
 - [LDEV-6457](https://luceeserver.atlassian.net/browse/LDEV-6457) — **behaviour change**: `websocketInfo()` only returns the sessions of the current web context, ordered newest first; called from inside a listener it only returns the sessions of that listener component. New optional argument `component` (`"*"` for all components). Instances now also contain `id`, `componentName`, `openTime` and `lastMessageTime`
