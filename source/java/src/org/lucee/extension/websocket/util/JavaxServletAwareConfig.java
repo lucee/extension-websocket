@@ -15,5 +15,6 @@ public class JavaxServletAwareConfig extends ServerEndpointConfig.Configurator {
 		 * httpSession); config.getUserProperties().put("httpSession", httpSession); } catch (Exception e) {
 		 * print.e(e); } print.e("modifyHandshake end");
 		 */
+		WSUtil.rememberHandshakeServletContext(config, request);
 	}
 }
