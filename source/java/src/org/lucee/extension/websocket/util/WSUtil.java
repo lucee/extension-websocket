@@ -1,12 +1,16 @@
 package org.lucee.extension.websocket.util;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.security.Principal;
+import java.util.Collections;
 import java.util.List;
+import java.util.WeakHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 
@@ -80,6 +84,134 @@ public class WSUtil {
 		return CFMLEngineFactory.getInstance().getCreationUtil().createMapping(cw, "/ws", path, null, Config.INSPECT_ONCE, true, false, false, false, true, true, null, -1, -1);
 	}
 
+	// user property (per websocket session) holding the ServletContext of the webapp that accepted the handshake
+	static final String SERVLET_CONTEXT_PROPERTY = "org.lucee.extension.websocket.servletContext";
+
+	// sessions whose ServletContext was already taken out of the user properties (so it is not exposed to CFML)
+	private static final Map<Object, Object> sessionServletContexts = Collections.synchronizedMap(new WeakHashMap<Object, Object>());
+
+	/**
+	 * Called from the endpoint configurator during the handshake. Tomcat passes a per-session endpoint config here and
+	 * copies its user properties into the websocket session, so the ServletContext of the webapp that accepted the
+	 * connection can later be read back from the session (see getSessionServletContext).
+	 */
+	static void rememberHandshakeServletContext(Object endpointConfig, Object handshakeRequest) {
+		try {
+			Object req = getFieldValue(handshakeRequest, "request"); // Tomcat WsHandshakeRequest, still set during modifyHandshake
+			if (req == null) return;
+			Object sc = callNoArg(req, "getServletContext");
+			if (sc == null) return;
+			Object props = callNoArg(endpointConfig, "getUserProperties");
+			if (props instanceof Map) ((Map) props).put(SERVLET_CONTEXT_PROPERTY, sc);
+		}
+		catch (Throwable t) {
+			// not Tomcat or unexpected internals: getConfig falls back to matching the context path
+		}
+	}
+
+	/**
+	 * ServletContext of the webapp (and host) that accepted this websocket connection, or null when it cannot be determined.
+	 */
+	static Object getSessionServletContext(Object session) {
+		if (session == null) return null;
+		Object cached = sessionServletContexts.get(session);
+		if (cached != null) return cached;
+		Object sc = null;
+		try {
+			Object props = callNoArg(session, "getUserProperties");
+			if (props instanceof Map) {
+				sc = ((Map) props).remove(SERVLET_CONTEXT_PROPERTY);
+			}
+		}
+		catch (Throwable t) {
+		}
+		if (sc == null) {
+			// fallback: Tomcat keeps the endpoint config of the session, its user properties hold the same value
+			try {
+				Object ec = getFieldValue(session, "endpointConfig");
+				Object props = ec == null ? null : callNoArg(ec, "getUserProperties");
+				if (props instanceof Map) sc = ((Map) props).get(SERVLET_CONTEXT_PROPERTY);
+			}
+			catch (Throwable t) {
+			}
+		}
+		if (sc == null) {
+			// fallback: the server container of a Tomcat session belongs to exactly one ServletContext
+			try {
+				Object container = getFieldValue(session, "webSocketContainer");
+				if (container != null) sc = getFieldValue(container, "servletContext");
+			}
+			catch (Throwable t) {
+			}
+		}
+		if (sc != null) sessionServletContexts.put(session, sc);
+		return sc;
+	}
+
+	private static Object getFieldValue(Object obj, String name) throws Exception {
+		if (obj == null) return null;
+		for (Class<?> c = obj.getClass(); c != null; c = c.getSuperclass()) {
+			try {
+				Field f = c.getDeclaredField(name);
+				f.setAccessible(true);
+				return f.get(obj);
+			}
+			catch (NoSuchFieldException e) {
+			}
+		}
+		return null;
+	}
+
+	private static Object callNoArg(Object obj, String method) throws Exception {
+		Method m = obj.getClass().getMethod(method);
+		m.setAccessible(true);
+		return m.invoke(obj);
+	}
+
+	private static String getRealPath(Object sc) {
+		if (sc == null) return null;
+		try {
+			String rp = (String) callGetRealPath(sc, "getRealPath");
+			if (rp == null) return null;
+			return CFMLEngineFactory.getInstance().getResourceUtil().prettifyPath(rp);
+		}
+		catch (Throwable t) {
+			return null;
+		}
+	}
+
+	private static Object callGetRealPath(Object obj, String method) throws Exception {
+		Method m = obj.getClass().getMethod(method, String.class);
+		return m.invoke(obj, "/");
+	}
+
+	/**
+	 * Find the web context whose ServletContext is the one that accepted the websocket connection. Several hosts can each
+	 * have a ROOT webapp, all with context path "", so the context path alone is not unique.
+	 */
+	private static ConfigWeb findConfigByServletContext(ConfigWeb[] webs, Object sessionSc) {
+		if (sessionSc == null) return null;
+		String sessionRealPath = null;
+		ConfigWeb realPathMatch = null;
+		for (ConfigWeb cw: webs) {
+			if (cw == null) continue;
+			Object sc;
+			try {
+				sc = getServletContext(cw);
+			}
+			catch (RuntimeException e) {
+				continue;
+			}
+			if (sc == null) continue;
+			if (sc == sessionSc) return cw;
+			if (realPathMatch == null) {
+				if (sessionRealPath == null) sessionRealPath = getRealPath(sessionSc);
+				if (sessionRealPath != null && sessionRealPath.equals(getRealPath(sc))) realPathMatch = cw;
+			}
+		}
+		return realPathMatch;
+	}
+
 	public static ConfigWeb getConfig(ConfigServer cs, Object session) {
 		// TODO make it better
 
@@ -89,6 +221,10 @@ public class WSUtil {
 
 		// single web context — no ambiguity, just use it
 		if (webs.length == 1 && webs[0] != null) return webs[0];
+
+		// prefer the web context of the webapp that accepted this connection (distinguishes ROOT webapps of different hosts)
+		ConfigWeb byServletContext = findConfigByServletContext(webs, getSessionServletContext(session));
+		if (byServletContext != null) return byServletContext;
 
 		// get a matching servletContext
 		for (ConfigWeb cw: webs) {
