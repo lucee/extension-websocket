@@ -832,6 +832,37 @@ public class WSUtil {
 		}
 	}
 
+	/**
+	 * Set attribute on ServletContext using reflection
+	 */
+	public static void setServletContextAttribute(ConfigWeb cw, String name, Object value) {
+		try {
+			Object sc = getServletContext(cw);
+			if (sc == null) return;
+			CFMLEngine eng = CFMLEngineFactory.getInstance();
+			eng.getClassUtil().callMethod(sc, eng.getCastUtil().toKey("setAttribute"), new Object[] { name, value });
+		}
+		catch (PageException e) {
+			throw new RuntimeException("Failed to set attribute [" + name + "] on ServletContext", e);
+		}
+	}
+
+	/**
+	 * Check whether the given Tomcat ServerContainer already has a /ws/* endpoint mapping registered
+	 * (used when upgrading live from an older extension version that only recorded the endpoint class
+	 * in System.getProperties() rather than as a ServletContext attribute).
+	 */
+	public static boolean hasWsEndpointMapping(Object oServerContainer) {
+		if (oServerContainer == null) return false;
+		try {
+			Method m = oServerContainer.getClass().getMethod("findMapping", String.class);
+			return m.invoke(oServerContainer, "/ws/_lucee_probe") != null;
+		}
+		catch (Throwable t) {
+			return false;
+		}
+	}
+
 	public static short getContainerType(ConfigWeb cw) {
 		if (containerType == TYPE_UNDEFINED) {
 			Object oServerContainer = getServletContextAttribute(cw, "javax.websocket.server.ServerContainer");

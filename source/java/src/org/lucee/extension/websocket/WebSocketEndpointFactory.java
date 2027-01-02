@@ -1,8 +1,11 @@
 package org.lucee.extension.websocket;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.lucee.extension.websocket.BaseWebSocketEndpoint.Instance;
@@ -52,7 +55,9 @@ public class WebSocketEndpointFactory {
 
 	//
 	private Map<String, Data> datas = new ConcurrentHashMap<>();
-	private volatile boolean isEndpointRegistered = false;
+	// LDEV-7234: track registered ServerContainers per webapp/host (identity-based)
+	private final Set<Object> registeredContainers = Collections.newSetFromMap(new IdentityHashMap<>());
+	private final Set<Class<?>> injectedLegacyEndpoints = Collections.newSetFromMap(new IdentityHashMap<>());
 	// set as soon as a web context was seen that this factory tried to register the endpoint for
 	private volatile boolean webContextSeen = false;
 	private Object token = new Object();
@@ -140,51 +145,53 @@ public class WebSocketEndpointFactory {
 		return l * 1000;
 	}
 
-	// register the websocket endpoint with the servlet container (one-time, thread-safe)
+	// register the websocket endpoint with this web context's servlet container (once per ServerContainer, thread-safe)
 	private void registerEndpoint(ConfigWeb cw) throws PageException {
-		if (isEndpointRegistered) return;
-		synchronized (token) {
-			if (isEndpointRegistered) return;
-			short containerType = WSUtil.getContainerType(cw);
-			Class<?> endpointClass = containerType == WSUtil.TYPE_JAKARTA ? JAKARTA_ENDPOINT_CLASS : (containerType == WSUtil.TYPE_JAVAX ? JAVAX_ENDPOINT_CLASS : null);
-			Object oServerContainer = WSUtil.getServletContextAttribute(cw, (containerType == WSUtil.TYPE_JAKARTA ? "jakarta" : "javax") + ".websocket.server.ServerContainer");
+		short containerType = WSUtil.getContainerType(cw);
+		Class<?> endpointClass = containerType == WSUtil.TYPE_JAKARTA ? JAKARTA_ENDPOINT_CLASS : (containerType == WSUtil.TYPE_JAVAX ? JAVAX_ENDPOINT_CLASS : null);
+		Object oServerContainer = WSUtil.getServletContextAttribute(cw, (containerType == WSUtil.TYPE_JAKARTA ? "jakarta" : "javax") + ".websocket.server.ServerContainer");
 
-			if (endpointClass == null) {
-				if (oServerContainer == null) throw eng.getExceptionUtil().createApplicationException("[javax.websocket.server.ServerContainer] not supported on this server.");
-				else throw eng.getExceptionUtil()
-						.createApplicationException("container [" + oServerContainer.getClass().getName() + "] not supported, only the following container are supported ["
-								+ jakarta.websocket.server.ServerContainer.class.getName() + ", " + javax.websocket.server.ServerContainer.class.getName() + "].");
+		if (endpointClass == null || oServerContainer == null) {
+			if (oServerContainer == null) throw eng.getExceptionUtil().createApplicationException("[javax.websocket.server.ServerContainer] not supported on this server.");
+			else throw eng.getExceptionUtil()
+					.createApplicationException("container [" + oServerContainer.getClass().getName() + "] not supported, only the following container are supported ["
+							+ jakarta.websocket.server.ServerContainer.class.getName() + ", " + javax.websocket.server.ServerContainer.class.getName() + "].");
+		}
+
+		synchronized (registeredContainers) {
+			if (registeredContainers.contains(oServerContainer)) return;
+		}
+
+		// LDEV-6972 / LDEV-7234: each webapp/host in Tomcat has its own ServletContext and ServerContainer,
+		// while multiple factory instances (startup race or Lucee restart) may target the same ServerContainer.
+		// Synchronizing on oServerContainer and storing the registered endpoint class on its ServletContext
+		// prevents duplicate addEndpoint() calls on the same container while registering on every webapp/host.
+		synchronized (oServerContainer) {
+			synchronized (registeredContainers) {
+				if (registeredContainers.contains(oServerContainer)) return;
 			}
 
-			// LDEV-6972: the startup hook can be instantiated more than once (e.g. deploy folder + config load),
-			// every instance has its own Registrar thread and its own token, so the guard above is not enough.
-			// claimEndpoint is atomic JVM wide (also across bundle class loaders), so only one caller ever adds the endpoint.
-			Properties props = System.getProperties();
-			Object endpoint = claimEndpoint(props, endpointClass);
+			Object existing = WSUtil.getServletContextAttribute(cw, ENDPOINT_PROPERTY);
+			// Live upgrade from an older extension version that only recorded ENDPOINT_PROPERTY in System.getProperties()
+			if (existing == null) {
+				Object legacy = System.getProperties().get(ENDPOINT_PROPERTY);
+				if (legacy instanceof Class && legacy != endpointClass && WSUtil.hasWsEndpointMapping(oServerContainer)) {
+					existing = legacy;
+					WSUtil.setServletContextAttribute(cw, ENDPOINT_PROPERTY, legacy);
+				}
+			}
 
-			// already registered by an other factory instance of this bundle
-			if (endpoint == endpointClass) {
+			// already registered on this container by another factory instance of this bundle
+			if (existing == endpointClass) {
 				String msg = "WebSocketEndpoint already registered with servlet container";
 				WSUtil.info(cs, msg);
 				WSUtil.info(cw, msg);
 			}
-			// update
-			else if (endpoint instanceof Class) {
-				String msg = "update existing WebSocketEndpoint with via injection";
-				WSUtil.info(cs, msg);
-				WSUtil.info(cw, msg);
-
-				CFMLEngine eng = CFMLEngineFactory.getInstance();
-				try {
-					if (containerType == WSUtil.TYPE_JAKARTA) eng.getClassUtil().callStaticMethod((Class) endpoint, "inject", new Object[] { new JakartaWebSocketEndpoint() });
-					else eng.getClassUtil().callStaticMethod((Class) endpoint, "inject", new Object[] { new JavaxWebSocketEndpoint() });
-				}
-				catch (PageException e) {
-					print.e(e);
-					throw e;
-				}
+			// update existing endpoint class on this container via injection (Lucee restart / extension update)
+			else if (existing instanceof Class) {
+				injectNewerVersion(cw, containerType, (Class<?>) existing);
 			}
-			// add
+			// add endpoint to this container
 			else {
 				String msg = "register WebSocketEndpoint with servlet container";
 				WSUtil.info(cs, msg);
@@ -192,16 +199,38 @@ public class WebSocketEndpointFactory {
 				try {
 					if (containerType == WSUtil.TYPE_JAKARTA) ((jakarta.websocket.server.ServerContainer) oServerContainer).addEndpoint(endpointClass);
 					else ((javax.websocket.server.ServerContainer) oServerContainer).addEndpoint(endpointClass);
+					WSUtil.setServletContextAttribute(cw, ENDPOINT_PROPERTY, endpointClass);
+					claimEndpoint(System.getProperties(), endpointClass);
 				}
 				catch (jakarta.websocket.DeploymentException | javax.websocket.DeploymentException | RuntimeException e) {
-					// some container are not able/do not allow to update the endpoint, but this is needed when the
-					// extension updates, so we inject us in the old extension version (see above).
-					// release the claim, so a later attempt can try again
-					props.remove(ENDPOINT_PROPERTY, endpointClass);
 					throw eng.getCastUtil().toPageException(e);
 				}
 			}
-			isEndpointRegistered = true;
+
+			synchronized (registeredContainers) {
+				registeredContainers.add(oServerContainer);
+			}
+		}
+	}
+
+	private void injectNewerVersion(ConfigWeb cw, short containerType, Class<?> existingEndpoint) throws PageException {
+		synchronized (injectedLegacyEndpoints) {
+			if (injectedLegacyEndpoints.contains(existingEndpoint)) return;
+			String msg = "update existing WebSocketEndpoint with via injection";
+			WSUtil.info(cs, msg);
+			WSUtil.info(cw, msg);
+
+			CFMLEngine eng = CFMLEngineFactory.getInstance();
+			try {
+				// LDEV-7234: pass a stateless delegated router so concurrent sessions across web contexts do not share mutable endpoint fields
+				Object router = containerType == WSUtil.TYPE_JAKARTA ? new JakartaWebSocketEndpoint(true) : new JavaxWebSocketEndpoint(true);
+				eng.getClassUtil().callStaticMethod(existingEndpoint, "inject", new Object[] { router });
+				injectedLegacyEndpoints.add(existingEndpoint);
+			}
+			catch (PageException e) {
+				print.e(e);
+				throw e;
+			}
 		}
 	}
 

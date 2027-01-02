@@ -34,7 +34,8 @@ public class BaseWebSocketEndpoint {
 	private final Date startTime;
 	private final WebSocketEndpointFactory factory;
 	private ConfigWeb cw;
-	private Mapping mapping;
+	private final boolean delegatedRouter;
+	private final Map<Object, BaseWebSocketEndpoint> delegatedSessions;
 	private static AsyncInvoker firstOpen;
 	private static AsyncInvoker lastClose;
 	private AsyncInvoker openAsync;
@@ -62,6 +63,14 @@ public class BaseWebSocketEndpoint {
 
 	// called by the Servelt engine
 	public BaseWebSocketEndpoint() {
+		this(false);
+	}
+
+	// LDEV-7234: when injected as newerVersion into a pre-restart endpoint class, act as a stateless
+	// per-session router so concurrent sessions across web contexts never share mutable endpoint state
+	protected BaseWebSocketEndpoint(boolean delegatedRouter) {
+		this.delegatedRouter = delegatedRouter;
+		this.delegatedSessions = delegatedRouter ? new ConcurrentHashMap<>() : null;
 		startTime = new Date();
 		WebSocketEndpointFactory f = null;
 		try {
@@ -74,19 +83,29 @@ public class BaseWebSocketEndpoint {
 		factory = f;
 
 		Config config = CFMLEngineFactory.getInstance().getThreadConfig();
-		if (config instanceof ConfigWeb) {
-			ConfigWeb cw = (ConfigWeb) config;
-			try {
-				PageContext pc = WSUtil.createPageContext(factory, cw, null, null);
-				mapping = factory.getComponentMapping(pc);
-
-			}
-			catch (Exception e) {
-				WSUtil.error(config, e);
-			}
-		}
-		else if (config != null) WSUtil.info(config, "init WebSocketEndpoint");
+		if (config != null && !(config instanceof ConfigWeb)) WSUtil.info(config, "init WebSocketEndpoint");
 		id = counter.incrementAndGet();
+	}
+
+	public boolean isDelegatedRouter() {
+		return delegatedRouter;
+	}
+
+	private BaseWebSocketEndpoint getDelegate(Object session, boolean create) {
+		if (session == null) return null;
+		return create ? delegatedSessions.computeIfAbsent(session, k -> new BaseWebSocketEndpoint()) : delegatedSessions.get(session);
+	}
+
+	private ConfigWeb resolveConfig(Object session, String componentName) {
+		if (this.cw != null) return this.cw;
+		try {
+			this.cw = WSUtil.getConfig(factory.getConfigServer(), session);
+			return this.cw;
+		}
+		catch (RuntimeException e) {
+			WSUtil.error(factory.getConfigServer(), "failed to resolve web context for websocket component [" + componentName + "]", e);
+			throw e;
+		}
 	}
 
 	public static void inject(Object nv) {
@@ -109,7 +128,14 @@ public class BaseWebSocketEndpoint {
 			return;
 		}
 
-		this.cw = WSUtil.getConfig(factory.getConfigServer(), session);
+		if (delegatedRouter) {
+			BaseWebSocketEndpoint ep = new BaseWebSocketEndpoint();
+			delegatedSessions.put(session, ep);
+			ep.onOpen(session, endpointConfig, componentName);
+			return;
+		}
+
+		resolveConfig(session, componentName);
 
 		synchronized (factory) {
 			factory.setSessions(cw, session);
@@ -185,6 +211,11 @@ public class BaseWebSocketEndpoint {
 					.toString(on(WSUtil.getConfig(factory.getConfigServer(), session), "onMessage", session, message, last, componentName));
 		}
 
+		if (delegatedRouter) {
+			return getDelegate(session, true).onMessage(session, message, last, componentName);
+		}
+		resolveConfig(session, componentName);
+
 		WSUtil.info(cw, "onMessage got involved for component [" + componentName + "] with session id [" + WSUtil.getId(cw, session) + "]");
 		Instance inst = instances.get(getId(session));
 		if (inst != null) inst.lastMessage = System.currentTimeMillis();
@@ -255,6 +286,11 @@ public class BaseWebSocketEndpoint {
 			}
 			return;
 		}
+		if (delegatedRouter) {
+			BaseWebSocketEndpoint ep = getDelegate(session, false);
+			if (ep != null) ep.onPong(session);
+			return;
+		}
 		Instance inst = instances.get(getId(session));
 		if (inst != null) inst.lastPong = System.currentTimeMillis();
 	}
@@ -263,6 +299,18 @@ public class BaseWebSocketEndpoint {
 		// in case we have a newer version injected, we use that newver version
 		if (newerVersion != null) {
 			on(WSUtil.getConfig(factory.getConfigServer(), session), "onError", session, t, componentName);
+			return;
+		}
+
+		if (delegatedRouter) {
+			getDelegate(session, true).onError(session, t, componentName);
+			return;
+		}
+		try {
+			resolveConfig(session, componentName);
+		}
+		catch (RuntimeException e) {
+			WSUtil.error(factory.getConfigServer(), "onError for component [" + componentName + "] without resolved web context", t);
 			return;
 		}
 
@@ -306,6 +354,13 @@ public class BaseWebSocketEndpoint {
 				on(WSUtil.getConfig(factory.getConfigServer(), session), "onClose", session, closeReason, componentName);
 				return;
 			}
+
+			if (delegatedRouter) {
+				BaseWebSocketEndpoint ep = delegatedSessions.remove(session);
+				if (ep != null) ep.onClose(session, closeReason, componentName);
+				return;
+			}
+			resolveConfig(session, componentName);
 
 			WSUtil.info(cw,
 					"onClose got involved for component [" + componentName + "], current session size [" + factory.getSessions(cw).size() + "], session size 0==last close");
@@ -444,17 +499,13 @@ public class BaseWebSocketEndpoint {
 	}
 
 	private Component getCFC(PageContext pc, Object session, String componentName) throws PageException, IOException {
-		if (mapping == null) {
-			mapping = factory.getComponentMapping(pc);
-			WSUtil.info(cw, "directory used is [" + mapping.getPhysical() + " - " + mapping.toString() + "]");
-
-		}
 		String id = getId(session);
 		Instance inst = instances.get(id);
 		if (inst == null) {
 			synchronized (session) {
 				inst = instances.get(id);
 				if (inst == null) {
+					Mapping mapping = factory.getComponentMapping(pc);
 					PageSource ps = mapping.getPageSource(componentName + ".cfc");
 					Component cfc = WSUtil.loadComponent(pc, ps, "/" + componentName + ".cfc", false, false, true);
 					instances.put(id, inst = new Instance(this, session, cfc, componentName, cw == null ? null : WSUtil.getContextId(cw)));

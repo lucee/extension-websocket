@@ -28,6 +28,10 @@ public class JavaxWebSocketEndpoint extends BaseWebSocketEndpoint {
 		super();
 	}
 
+	public JavaxWebSocketEndpoint(boolean delegatedRouter) {
+		super(delegatedRouter);
+	}
+
 	@OnOpen
 	public void onOpen(Session session, EndpointConfig config, @PathParam("component-name") String componentName) throws PageException, IOException {
 		super.onOpen(session, config, componentName);
