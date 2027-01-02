@@ -27,6 +27,10 @@ public class JakartaWebSocketEndpoint extends BaseWebSocketEndpoint {
 		super();
 	}
 
+	public JakartaWebSocketEndpoint(boolean delegatedRouter) {
+		super(delegatedRouter);
+	}
+
 	@OnOpen
 	public void onOpen(Session session, EndpointConfig config, @PathParam("component-name") String componentName) throws PageException, IOException {
 		super.onOpen(session, config, componentName);

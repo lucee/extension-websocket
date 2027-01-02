@@ -42,6 +42,19 @@ try {
 	assert( registered.getClass().getName() == "java.lang.Class", "system property [lucee.websocket.endpoint] is not a class" );
 	writeOutput( "registered endpoint: #registered.getName()#" & chr( 10 ) );
 
+	// 1b. LDEV-7234: endpoint class is also tracked per ServletContext so every webapp/host registers on its own ServerContainer
+	scRegistered = wsUtil.getServletContextAttribute( getPageContext().getConfig(), "lucee.websocket.endpoint" );
+	assert( !isNull( scRegistered ), "ServletContext attribute [lucee.websocket.endpoint] is not set" );
+	assert( scRegistered.getClass().getName() == "java.lang.Class", "ServletContext attribute [lucee.websocket.endpoint] is not a class" );
+	assert( scRegistered.getName() == registered.getName(), "ServletContext endpoint [#scRegistered.getName()#] does not match [#registered.getName()#]" );
+
+	// 1c. LDEV-7234: delegated router constructor isolates per-session state when injected as newerVersion
+	epDirect = loadExtensionClass( registered.getName() ).init();
+	epRouter = loadExtensionClass( registered.getName() ).init( true );
+	assert( !epDirect.isDelegatedRouter(), "default endpoint constructor must not be a delegated router" );
+	assert( epRouter.isDelegatedRouter(), "delegated router constructor must report isDelegatedRouter() == true" );
+	writeOutput( "SUCCESS: ServletContext endpoint tracking and delegated router verified" & chr( 10 ) );
+
 	// 2. concurrent claims on one registry: only one caller may add the endpoint
 	for ( round = 1; round <= ROUNDS; round++ ) {
 		props = createObject( "java", "java.util.Properties" ).init();
